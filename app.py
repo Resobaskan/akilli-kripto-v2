@@ -1,153 +1,744 @@
+
 import streamlit as st
 import pandas as pd
 import numpy as np
-import yfinance as yf
+import ccxt
 from datetime import datetime
+import time
 
-st.set_page_config(page_title="Akıllı Piyasa BIST V1", page_icon="📈", layout="wide")
-st.markdown("""<style>.block-container{padding-top:1.2rem}.metric-card{padding:.6rem;border-radius:10px}</style>""", unsafe_allow_html=True)
-st.title("📈 AKILLI PİYASA BIST V1")
-st.caption("RESOBASKAN KATKILARIYLA · Günlük yön + saatlik giriş teyidi · Yalnızca analiz, gerçek emir yok")
+st.set_page_config(
+    page_title="Akıllı Kripto V2",
+    page_icon="📈",
+    layout="wide"
+)
 
-# Başlangıç listesi; tam/güncel pazar evreni için CSV yükleme kullanılmalıdır.
-DEFAULT_TICKERS = "AEFES AGHOL AGROT AHGAZ AKBNK AKCNS AKFGY AKFYE AKSA AKSEN ALARK ALBRK ALFAS ANHYT ANSGR ARCLK ASELS ASTOR ASUZU BIMAS BIOEN BRSAN BRYAT BSOKE CANTE CCOLA CIMSA CLEBI DOAS DOHOL EGEEN ECILC EKGYO ENERY ENJSA ENKAI EREGL EUPWR FROTO GARAN GESAN GOLTS GUBRF HALKB HEKTS ISCTR ISDMR ISFIN ISGYO ISMEN KARSN KCAER KCHOL KONTR KONYA KOZAA KOZAL KRDMD MAVI MGROS MIATK ODAS OTKAR OYAKC PASEU PETKM PGSUS QUAGR SAHOL SASA SDTTR SISE SKBNK SMRTG SOKM TABGD TAVHL TCELL THYAO TKFEN TOASO TSKB TTKOM TTRAK TUKAS TUPRS TURSG ULKER VAKBN VESBE VESTL YKBNK ZOREN".split()
+# ==========================================
+# AKILLI KRIPTO V2
+# GERCEK PIYASA VERISI - EMIR GONDERMEZ
+# ==========================================
+
+EXCHANGES = ["binance", "mexc", "bybit", "okx"]
+
+st.markdown("""
+<style>
+.stApp {
+    background-color: #0c1421;
+    color: #e8eef7;
+}
+[data-testid="stHeader"] {
+    background: #0c1421;
+}
+.block-container {
+    padding-top: 1.2rem;
+    max-width: 1600px;
+}
+div[data-testid="stMetric"] {
+    background: #172538;
+    border: 1px solid #263a52;
+    padding: 14px;
+    border-radius: 12px;
+}
+section[data-testid="stSidebar"] {
+    background: #111d2d;
+}
+</style>
+""", unsafe_allow_html=True)
+
+st.title("📈 AKILLI KRİPTO V2")
+st.caption("MULTI EXCHANGE SCANNER | PROFESSIONAL TERMINAL")
+
+# ==========================================
+# SESSION STATE
+# ==========================================
+
+if "results" not in st.session_state:
+    st.session_state.results = pd.DataFrame()
+
+if "last_scan" not in st.session_state:
+    st.session_state.last_scan = 0
+
+if "errors" not in st.session_state:
+    st.session_state.errors = []
+
+# ==========================================
+# INDICATORS
+# ==========================================
+
+def calculate_ema(series, period):
+    return series.ewm(span=period, adjust=False).mean()
+
+
+def calculate_rsi(series, period=14):
+    delta = series.diff()
+
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    avg_gain = gain.ewm(
+        alpha=1 / period, adjust=False
+    ).mean()
+
+    avg_loss = loss.ewm(
+        alpha=1 / period, adjust=False
+    ).mean()
+
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+
+    return 100 - (100 / (1 + rs))
+
+
+def calculate_adx(df, period=14):
+    high = df["high"]
+    low = df["low"]
+    close = df["close"]
+
+    up = high.diff()
+    down = -low.diff()
+
+    plus_dm = pd.Series(
+        np.where((up > down) & (up > 0), up, 0),
+        index=df.index
+    )
+
+    minus_dm = pd.Series(
+        np.where((down > up) & (down > 0), down, 0),
+        index=df.index
+    )
+
+    tr = pd.concat([
+        high - low,
+        abs(high - close.shift()),
+        abs(low - close.shift())
+    ], axis=1).max(axis=1)
+
+    atr = tr.ewm(
+        alpha=1 / period, adjust=False
+    ).mean()
+
+    plus_di = (
+        100 * plus_dm.ewm(
+            alpha=1 / period, adjust=False
+        ).mean() / atr
+    )
+
+    minus_di = (
+        100 * minus_dm.ewm(
+            alpha=1 / period, adjust=False
+        ).mean() / atr
+    )
+
+    dx = (
+        100 * abs(plus_di - minus_di)
+        / (plus_di + minus_di).replace(0, np.nan)
+    )
+
+    adx = dx.ewm(
+        alpha=1 / period, adjust=False
+    ).mean()
+
+    return adx, plus_di, minus_di
+
+
+# ==========================================
+# EXCHANGE CONNECTION
+# ==========================================
+
+@st.cache_resource
+def get_exchange(exchange_id):
+    cls = getattr(ccxt, exchange_id)
+
+    return cls({
+        "enableRateLimit": True,
+        "timeout": 20000,
+        "options": {"defaultType": "spot"}
+    })
+
+
+STABLES = {
+    "USDT", "USDC", "BUSD", "FDUSD",
+    "TUSD", "DAI", "EUR", "TRY",
+    "USD", "USDE", "USTC"
+}
+
 
 @st.cache_data(ttl=900, show_spinner=False)
-def get_data(symbol, period, interval):
-    try:
-        df = yf.download(symbol, period=period, interval=interval, auto_adjust=True, progress=False, threads=False)
-        if df is None or df.empty:
-            return pd.DataFrame()
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        cols = ["Open", "High", "Low", "Close", "Volume"]
-        if not set(cols).issubset(df.columns):
-            return pd.DataFrame()
-        return df[cols].dropna()
-    except Exception:
-        return pd.DataFrame()
+def get_market_list(exchange_id, coin_limit):
 
-def rsi(s, n=14):
-    delta = s.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1/n, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1/n, adjust=False).mean()
-    rs = gain / loss.replace(0, np.nan)
-    return 100 - 100/(1+rs)
+    ex = get_exchange(exchange_id)
 
-def indicators(df):
-    x = df.copy()
-    for n in (20, 50, 200):
-        x[f"EMA{n}"] = x.Close.ewm(span=n, adjust=False).mean()
-    x["RSI14"] = rsi(x.Close)
-    up, down = x.High.diff(), -x.Low.diff()
-    plus_dm = pd.Series(np.where((up > down) & (up > 0), up, 0), index=x.index)
-    minus_dm = pd.Series(np.where((down > up) & (down > 0), down, 0), index=x.index)
-    tr = pd.concat([x.High-x.Low, (x.High-x.Close.shift()).abs(), (x.Low-x.Close.shift()).abs()], axis=1).max(axis=1)
-    atr = tr.ewm(alpha=1/14, adjust=False).mean().replace(0, np.nan)
-    x["PDI"] = 100*plus_dm.ewm(alpha=1/14, adjust=False).mean()/atr
-    x["MDI"] = 100*minus_dm.ewm(alpha=1/14, adjust=False).mean()/atr
-    dx = 100*(x.PDI-x.MDI).abs()/(x.PDI+x.MDI).replace(0, np.nan)
-    x["ADX14"] = dx.ewm(alpha=1/14, adjust=False).mean()
-    x["VOL20"] = x.Volume.rolling(20).mean()
-    return x
+    markets = ex.load_markets()
+    tickers = ex.fetch_tickers()
 
-def analyze(ticker):
-    d0 = get_data(ticker + ".IS", "2y", "1d")
-    h0 = get_data(ticker + ".IS", "60d", "1h")
-    if len(d0) < 205 or len(h0) < 30:
-        return None
-    d, h = indicators(d0), indicators(h0)
-    last = d.iloc[-1]
-    # Haftalık oran: son günlük kapanış / beş seans önceki kapanış.
-    base = d.iloc[-6]
-    hour = h.iloc[-1]
-    price = float(last.Close)
-    weekly_pct = (price / float(base.Close) - 1) * 100 if base.Close else np.nan
-    # Yaklaşık destek/direnç: son 20 tamamlanmış günlük mumun dip/tepe aralığı.
-    window = d.iloc[-21:-1]
-    support, resistance = float(window.Low.min()), float(window.High.max())
-    support_gap = (price / support - 1) * 100 if support else np.nan
-    resistance_room = (resistance / price - 1) * 100 if price else np.nan
-    daily_trend = bool(last.Close > last.EMA50 > last.EMA200 and last.EMA20 > last.EMA50)
-    hourly_confirm = bool(hour.Close > hour.EMA20 > hour.EMA50 and hour.PDI > hour.MDI)
-    rsi_ok = bool(48 <= hour.RSI14 <= 72)
-    adx_ok = bool(hour.ADX14 >= 18)
-    volume_ratio = float(hour.Volume/hour.VOL20) if pd.notna(hour.VOL20) and hour.VOL20 else np.nan
-    volume_ok = bool(pd.notna(volume_ratio) and volume_ratio >= .8)
-    support_ok, room_ok = bool(support_gap <= 6), bool(resistance_room >= 3)
-    score = 25*daily_trend + 20*hourly_confirm + 15*rsi_ok + 10*adx_ok + 10*volume_ok + 10*support_ok + 10*room_ok
-    if daily_trend and hourly_confirm and rsi_ok and adx_ok and support_ok and room_ok:
-        signal = "ALIM ADAYI"
-    elif daily_trend and hourly_confirm:
-        signal = "TEYİT / KONUM BEKLE"
+    rows = []
+
+    for symbol, market in markets.items():
+
+        if not market.get("spot"):
+            continue
+
+        if market.get("active") is False:
+            continue
+
+        if market.get("quote") != "USDT":
+            continue
+
+        base = market.get("base")
+
+        if not base or base in STABLES:
+            continue
+
+        ticker = tickers.get(symbol, {})
+
+        volume = ticker.get("quoteVolume")
+        price = ticker.get("last")
+
+        try:
+            volume = float(volume)
+            price = float(price)
+        except (TypeError, ValueError):
+            continue
+
+        if volume <= 0 or price <= 0:
+            continue
+
+        rows.append({
+            "coin": base,
+            "symbol": symbol,
+            "exchange": exchange_id.upper(),
+            "volume": volume,
+            "price": price,
+            "change24": ticker.get("percentage")
+        })
+
+    rows.sort(
+        key=lambda x: x["volume"],
+        reverse=True
+    )
+
+    return rows[:coin_limit]
+
+
+# ==========================================
+# CANDLE DATA
+# ==========================================
+
+def get_candles(ex, symbol, timeframe, limit):
+
+    data = ex.fetch_ohlcv(
+        symbol,
+        timeframe=timeframe,
+        limit=limit
+    )
+
+    df = pd.DataFrame(
+        data,
+        columns=[
+            "timestamp",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume"
+        ]
+    )
+
+    if len(df) < 60:
+        raise ValueError("Yetersiz mum verisi")
+
+    # Son tamamlanmamış mum kullanılmaz.
+    return df.iloc[:-1].copy()
+
+
+# ==========================================
+# COIN ANALYSIS
+# ==========================================
+
+def analyze_coin(item):
+
+    ex = get_exchange(item["exchange"].lower())
+    symbol = item["symbol"]
+
+    daily = get_candles(ex, symbol, "1d", 220)
+    four_hour = get_candles(ex, symbol, "4h", 120)
+    hourly = get_candles(ex, symbol, "1h", 120)
+
+    for df in [daily, four_hour, hourly]:
+
+        df["ema20"] = calculate_ema(df["close"], 20)
+        df["ema50"] = calculate_ema(df["close"], 50)
+        df["rsi"] = calculate_rsi(df["close"])
+
+    daily["ema200"] = calculate_ema(
+        daily["close"], 200
+    )
+
+    adx, plus_di, minus_di = calculate_adx(hourly)
+
+    hourly["adx"] = adx
+    hourly["plus_di"] = plus_di
+    hourly["minus_di"] = minus_di
+
+    D = daily.iloc[-1]
+    H = four_hour.iloc[-1]
+    E = hourly.iloc[-1]
+
+    # DAILY TREND
+    daily_up = (
+        D["close"] > D["ema50"]
+        and D["ema50"] > D["ema200"]
+    )
+
+    # FOUR HOUR CONFIRMATION
+    four_up = (
+        H["close"] > H["ema20"]
+        and H["ema20"] > H["ema50"]
+    )
+
+    # HOURLY ENTRY
+    hourly_up = (
+        E["close"] > E["ema20"]
+        and 48 <= E["rsi"] <= 72
+    )
+
+    # TREND STRENGTH
+    strong = (
+        pd.notna(E["adx"])
+        and E["adx"] >= 18
+        and E["plus_di"] > E["minus_di"]
+    )
+
+    volume_average = hourly["volume"].rolling(20).mean().iloc[-1]
+
+    volume_ratio = (
+        E["volume"] / volume_average
+        if pd.notna(volume_average) and volume_average > 0
+        else 0
+    )
+
+    # ======================================
+    # SCORING
+    # ======================================
+
+    score = 0
+
+    score += 30 if daily_up else (
+        12 if D["close"] > D["ema50"] else 0
+    )
+
+    score += 25 if four_up else (
+        10 if H["close"] > H["ema50"] else 0
+    )
+
+    score += 20 if hourly_up else (
+        8 if E["close"] > E["ema20"] else 0
+    )
+
+    score += 15 if strong else 0
+
+    score += 10 if volume_ratio >= 1.2 else (
+        5 if volume_ratio >= 0.8 else 0
+    )
+
+    score = min(100, int(score))
+
+    if (
+        daily_up and four_up and hourly_up
+        and strong and volume_ratio >= 0.8
+        and score >= 75
+    ):
+        signal = "ALIM OLUMLU"
+
+    elif score >= 50:
+        signal = "TEYIT BEKLE"
+
     else:
-        signal = "BEKLE"
-    return {"Hisse":ticker,"Sinyal":signal,"Puan":int(score),"Haftalık %":weekly_pct,"Fiyat":price,
-            "Destek":support,"Direnç":resistance,"Desteğe Uzaklık %":support_gap,
-            "Dirence Potansiyel %":resistance_room,"RSI (1s)":float(hour.RSI14),"ADX (1s)":float(hour.ADX14),
-            "+DI (1s)":float(hour.PDI),"-DI (1s)":float(hour.MDI),"Hacim/Ort. (1s)":volume_ratio,
-            "Günlük EMA20":float(last.EMA20),"Günlük EMA50":float(last.EMA50),"Günlük EMA200":float(last.EMA200)}
+        signal = "RISKLI / UZAK DUR"
+
+    # ======================================
+    # SUPPORT / RESISTANCE
+    # ======================================
+
+    support = float(
+        four_hour["low"].tail(20).min()
+    )
+
+    resistance = float(
+        four_hour["high"].tail(20).max()
+    )
+
+    price = float(E["close"])
+
+    stop_watch = support * 0.985
+
+    change7 = (
+        daily["close"].iloc[-1]
+        / daily["close"].iloc[-8] - 1
+    ) * 100
+
+    return {
+        "COIN": item["coin"],
+        "BORSA": item["exchange"],
+        "PARITE": symbol,
+        "FIYAT": price,
+        "24S HACIM": item["volume"],
+        "24S %": item["change24"],
+        "7G %": change7,
+        "RSI": float(E["rsi"]),
+        "ADX": float(E["adx"]),
+        "DI+": float(E["plus_di"]),
+        "DI-": float(E["minus_di"]),
+        "HACIM ORANI": float(volume_ratio),
+        "DESTEK": support,
+        "DIRENC": resistance,
+        "STOP IZLEME": stop_watch,
+        "PUAN": score,
+        "SINYAL": signal,
+        "chart": hourly[
+            ["timestamp", "close", "ema20", "ema50"]
+        ].tail(100).copy()
+    }
+
+
+# ==========================================
+# SCAN ENGINE
+# ==========================================
+
+def run_scan(exchange_ids, coin_limit):
+
+    candidates = []
+    errors = []
+
+    progress = st.progress(0)
+
+    for i, exchange_id in enumerate(exchange_ids):
+
+        try:
+            rows = get_market_list(
+                exchange_id, coin_limit
+            )
+
+            candidates.extend(rows)
+
+        except Exception as exc:
+            errors.append(
+                f"{exchange_id.upper()}: {str(exc)[:150]}"
+            )
+
+        progress.progress(
+            (i + 1) / (len(exchange_ids) + 1)
+        )
+
+    # Aynı coin için en yüksek hacimli seçili borsa.
+    unique = {}
+
+    for item in candidates:
+
+        key = item["coin"]
+
+        if (
+            key not in unique
+            or item["volume"] > unique[key]["volume"]
+        ):
+            unique[key] = item
+
+    candidates = sorted(
+        unique.values(),
+        key=lambda x: x["volume"],
+        reverse=True
+    )
+
+    results = []
+
+    for i, item in enumerate(candidates):
+
+        try:
+            result = analyze_coin(item)
+            results.append(result)
+
+        except Exception as exc:
+            errors.append(
+                f"{item['exchange']} {item['symbol']}: {str(exc)[:120]}"
+            )
+
+        progress.progress(
+            (len(exchange_ids) + i + 1)
+            / (len(exchange_ids) + len(candidates))
+        )
+
+    progress.empty()
+
+    return results, errors
+
+
+# ==========================================
+# SIDEBAR
+# ==========================================
 
 with st.sidebar:
-    st.header("Tarama ayarları")
-    uploaded = st.file_uploader("Hisse evreni CSV yükle", type=["csv"], help="CSV içinde Hisse adlı sütun veya ilk sütunda BIST kodları olmalı.")
-    if uploaded:
-        try:
-            frame = pd.read_csv(uploaded)
-            col = "Hisse" if "Hisse" in frame.columns else frame.columns[0]
-            universe = frame[col].dropna().astype(str).str.upper().str.strip().tolist()
-        except Exception:
-            universe = DEFAULT_TICKERS
-            st.error("CSV okunamadı; başlangıç listesi kullanılacak.")
-    else:
-        universe = DEFAULT_TICKERS
-    universe = list(dict.fromkeys(t.replace(".IS", "") for t in universe if t and t != "NAN"))
-    count = st.slider("Taranacak hisse sayısı", 10, max(10, len(universe)), min(80, len(universe)), 10)
-    universe = universe[:count]
-    start = st.button("🔎 TARAMAYI BAŞLAT", type="primary", use_container_width=True)
-    st.caption("Veri kaynağı Yahoo Finance / yfinance. Veri gecikmeli, eksik veya erişilemez olabilir.")
 
-st.subheader("Tarama sonuçları")
-st.write(f"Evren: **{len(universe)} hisse** · {datetime.now().strftime('%d.%m.%Y %H:%M')}")
-st.info("Destek/direnç, son 20 tamamlanmış günlük mumun en düşük/en yüksek seviyelerinden türetilen yaklaşık seviyelerdir; kesin işlem seviyesi değildir.")
-if start:
-    results=[]
-    bar=st.progress(0)
-    status=st.empty()
-    for i, ticker in enumerate(universe):
-        status.write(f"Veri inceleniyor: {ticker} ({i+1}/{len(universe)})")
-        row=analyze(ticker)
-        if row is not None:
-            results.append(row)
-        bar.progress((i+1)/len(universe))
-    status.empty(); bar.empty()
-    if results:
-        st.session_state["results"] = pd.DataFrame(results).sort_values(["Puan","Haftalık %"], ascending=[False,False])
-        st.success(f"{len(results)} hisse için veri alındı. Veri alınamayan semboller listelenmedi.")
-    else:
-        st.error("Veri alınamadı. Sembol biçimini ve veri kaynağı erişimini kontrol edin.")
+    st.header("⚙️ TARAMA AYARLARI")
 
-if "results" in st.session_state:
-    data=st.session_state["results"]
-    a,b,c=st.columns(3)
-    a.metric("ALIM ADAYI", int((data.Sinyal=="ALIM ADAYI").sum()))
-    b.metric("TEYİT / KONUM BEKLE", int((data.Sinyal=="TEYİT / KONUM BEKLE").sum()))
-    c.metric("Verisi gelen", len(data))
-    signals=st.multiselect("Sinyal filtresi", data.Sinyal.unique().tolist(), default=data.Sinyal.unique().tolist())
-    view=data[data.Sinyal.isin(signals)]
-    columns=["Hisse","Sinyal","Puan","Haftalık %","Fiyat","Destek","Direnç","Desteğe Uzaklık %","Dirence Potansiyel %","RSI (1s)","ADX (1s)","+DI (1s)","-DI (1s)"]
-    st.dataframe(view[columns].style.format({"Haftalık %":"{:+.2f}%","Fiyat":"{:.2f}","Destek":"{:.2f}","Direnç":"{:.2f}","Desteğe Uzaklık %":"{:.2f}%","Dirence Potansiyel %":"{:.2f}%","RSI (1s)":"{:.1f}","ADX (1s)":"{:.1f}","+DI (1s)":"{:.1f}","-DI (1s)":"{:.1f}"}), use_container_width=True, height=560)
-    st.download_button("📥 Sonuçları CSV indir", view.to_csv(index=False).encode("utf-8-sig"), file_name="akilli_piyasa_bist_sonuclari.csv", mime="text/csv")
-    if not view.empty:
-        selected=st.selectbox("Hisse detayını gör", view.Hisse.tolist())
-        r=view[view.Hisse==selected].iloc[0]
-        st.markdown(f"### {selected} · {r['Sinyal']}")
-        m1,m2,m3,m4=st.columns(4)
-        m1.metric("Haftalık değişim",f"{r['Haftalık %']:+.2f}%")
-        m2.metric("Fiyat",f"{r['Fiyat']:.2f} TL")
-        m3.metric("Destek",f"{r['Destek']:.2f} TL")
-        m4.metric("Direnç",f"{r['Direnç']:.2f} TL")
+    selected_exchanges = st.multiselect(
+        "Borsalar",
+        EXCHANGES,
+        default=EXCHANGES,
+        format_func=lambda x: x.upper()
+    )
+
+    coin_limit = st.slider(
+        "Borsa başına coin",
+        3, 30, 10
+    )
+
+    auto_scan = st.toggle(
+        "15 dakika otomatik tarama",
+        value=False
+    )
+
+    st.divider()
+
+    st.caption(
+        "Spot USDT pariteleri kullanılır. "
+        "API anahtarı ve emir yetkisi gerekmez."
+    )
+
+
+# ==========================================
+# AUTO REFRESH
+# ==========================================
+
+scan_clicked = False
+
+if auto_scan:
+
+    try:
+        from streamlit_autorefresh import st_autorefresh
+
+        st_autorefresh(
+            interval=15 * 60 * 1000,
+            key="auto_refresh"
+        )
+
+        if (
+            st.session_state.last_scan == 0
+            or time.time() - st.session_state.last_scan >= 900
+        ):
+            scan_clicked = True
+
+    except ImportError:
+        st.warning(
+            "Otomatik yenileme paketi kurulu değil."
+        )
+
+
+# ==========================================
+# SCAN BUTTON
+# ==========================================
+
+col1, col2 = st.columns([1, 3])
+
+with col1:
+
+    if st.button(
+        "🔄 TARAMAYI BAŞLAT",
+        type="primary",
+        use_container_width=True
+    ):
+        scan_clicked = True
+
+with col2:
+
+    if st.session_state.last_scan:
+        st.caption(
+            "Son tarama: "
+            + datetime.fromtimestamp(
+                st.session_state.last_scan
+            ).strftime("%d.%m.%Y %H:%M:%S")
+        )
+    else:
+        st.caption("Henüz tarama yapılmadı.")
+
+
+if scan_clicked:
+
+    if not selected_exchanges:
+
+        st.warning("En az bir borsa seçmelisin.")
+
+    else:
+
+        with st.spinner(
+            "Borsalar taranıyor ve analiz yapılıyor..."
+        ):
+
+            rows, errors = run_scan(
+                selected_exchanges,
+                coin_limit
+            )
+
+        if rows:
+
+            result_df = pd.DataFrame(rows)
+
+            result_df = result_df.sort_values(
+                ["PUAN", "24S HACIM"],
+                ascending=[False, False]
+            )
+
+            st.session_state.results = result_df
+
+        st.session_state.errors = errors
+        st.session_state.last_scan = time.time()
+
+
+# ==========================================
+# TERMINAL DISPLAY
+# ==========================================
+
+df = st.session_state.results.copy()
+
+if not df.empty:
+
+    buy = df[df["SINYAL"] == "ALIM OLUMLU"]
+    wait = df[df["SINYAL"] == "TEYIT BEKLE"]
+    risk = df[df["SINYAL"] == "RISKLI / UZAK DUR"]
+
+    c1, c2, c3, c4 = st.columns(4)
+
+    c1.metric("ANALIZ EDILEN", len(df))
+    c2.metric("ALIM OLUMLU", len(buy))
+    c3.metric("TEYIT BEKLE", len(wait))
+    c4.metric("RISKLI", len(risk))
+
+    st.divider()
+
+    st.subheader("📊 SINYAL MERKEZI")
+
+    tab1, tab2, tab3, tab4 = st.tabs([
+        "🟢 ALIM OLUMLU",
+        "🟡 TEYIT BEKLE",
+        "🔴 RISKLI",
+        "📋 TUM COINLER"
+    ])
+
+    columns = [
+        "COIN", "BORSA", "FIYAT",
+        "24S HACIM", "7G %",
+        "RSI", "ADX", "DESTEK",
+        "DIRENC", "PUAN", "SINYAL"
+    ]
+
+    with tab1:
+        st.dataframe(
+            buy[columns],
+            use_container_width=True,
+            hide_index=True
+        )
+
+    with tab2:
+        st.dataframe(
+            wait[columns],
+            use_container_width=True,
+            hide_index=True
+        )
+
+    with tab3:
+        st.dataframe(
+            risk[columns],
+            use_container_width=True,
+            hide_index=True
+        )
+
+    with tab4:
+        st.dataframe(
+            df[columns],
+            use_container_width=True,
+            hide_index=True
+        )
+
+    # ======================================
+    # COIN DETAIL
+    # ======================================
+
+    st.divider()
+    st.subheader("🔍 COIN ANALIZ TERMINALI")
+
+    options = [
+        f"{row['COIN']} | {row['BORSA']} | {row['PARITE']}"
+        for _, row in df.iterrows()
+    ]
+
+    selected = st.selectbox(
+        "Coin seç",
+        options
+    )
+
+    index = options.index(selected)
+    item = df.iloc[index]
+
+    a, b, c, d = st.columns(4)
+
+    a.metric("PUAN", f"{item['PUAN']}/100")
+    b.metric("RSI", f"{item['RSI']:.1f}")
+    c.metric("ADX", f"{item['ADX']:.1f}")
+    d.metric("HACIM ORANI", f"{item['HACIM ORANI']:.2f}x")
+
+    st.write(
+        f"**{item['COIN']} / {item['BORSA']}**"
+    )
+
+    x, y, z = st.columns(3)
+
+    x.metric("DESTEK", f"{item['DESTEK']:.8g}")
+    y.metric("DIRENC", f"{item['DIRENC']:.8g}")
+    z.metric("STOP IZLEME", f"{item['STOP IZLEME']:.8g}")
+
+    chart = item["chart"].copy()
+
+    chart["ZAMAN"] = pd.to_datetime(
+        chart["timestamp"],
+        unit="ms"
+    )
+
+    chart = chart.set_index("ZAMAN")[
+        ["close", "ema20", "ema50"]
+    ]
+
+    chart.columns = ["FIYAT", "EMA20", "EMA50"]
+
+    st.line_chart(chart)
+
+    st.caption(
+        "Puanlar otomatik ön eleme içindir. "
+        "Kesin alım tavsiyesi veya getiri garantisi değildir."
+    )
+
 else:
-    st.warning("Henüz tarama yapılmadı. Soldan hisse evrenini seçip taramayı başlat.")
 
-st.caption("Bu uygulama karar destek amaçlıdır; yatırım tavsiyesi veya kâr garantisi değildir. İlk sürümde veri kaynağı ve destek/direnç yöntemi sınırlıdır.")
+    st.info(
+        "Tarama başlatıldığında sonuçlar burada görünecek."
+    )
+
+    st.markdown("""
+    **ANALIZ MOTORU**
+
+    - Günlük: Ana trend
+    - 4 Saat: Trend teyidi
+    - 1 Saat: Giriş teyidi
+    - EMA20 / EMA50 / EMA200
+    - RSI14 / ADX14 / DI
+    - Hacim ve destek-direnç
+    """)
+
+# ==========================================
+# ERRORS
+# ==========================================
+
+if st.session_state.errors:
+
+    with st.expander(
+        f"Veri alınamayan kaynaklar ({len(st.session_state.errors)})"
+    ):
+
+        for error in st.session_state.errors:
+            st.write("• " + error)
